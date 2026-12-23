@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""4-servo quadruped for Raspberry Pi 5 (gpiozero + lgpio)."""
+import json, math, random, subprocess, sys, threading, time
+from pathlib import Path
+from gpiozero import AngularServo, DistanceSensor
+
+SERVO_PINS = {"fl": 17, "fr": 18, "bl": 22, "br": 23}
+SENSOR_PINS = {"front": (5, 6), "rear": (24, 25)}   # (trigger, echo)
+CONFIG = Path(__file__).with_name("config.json")
+AMP = 20            # leg swing, degrees each side of neutral
+STOP_CM = 15        # never drive closer than this
+CLEAR_CM = 25       # auto mode wants this much room ahead
+DT = 0.02
+
+
+def load_cal():
+    cal = {n: {"trim": 0, "invert": n in ("fr", "br")} for n in SERVO_PINS}
+    if CONFIG.exists():
+        cal.update(json.loads(CONFIG.read_text()))
+    return cal
+
+
+class Robot:
+    def __init__(self):
+        self.cal = load_cal()
+        self.servos = {n: AngularServo(p, initial_angle=None, min_angle=0, max_angle=180,
+                       min_pulse_width=0.0005, max_pulse_width=0.0025)
+                       for n, p in SERVO_PINS.items()}
+        self.sensors = {n: DistanceSensor(echo=e, trigger=t, max_distance=2, queue_len=5)
+                        for n, (t, e) in SENSOR_PINS.items()}
+        self.pos = dict.fromkeys(SERVO_PINS, 0.0)   # + means foot forward
+        self.mode, self.cmd, self.gait = "manual", "stop", "creep"
+        self.speed, self.version, self.action = 3, 0, "stop"
+        self.last_seen = time.time()
+        self.running = True
+
+    # ---------- servos ----------
+    def write(self, leg, pos):
+        self.pos[leg] = pos
+        c = self.cal[leg]
+        angle = 90 + c["trim"] + (-pos if c["invert"] else pos)
+        self.servos[leg].angle = max(40, min(140, angle))
+
+    def neutral(self):
+        for leg in self.servos:
+            self.write(leg, 0)
+
+    def relax(self):
+        for s in self.servos.values():
+            s.value = None          # no pulses: no jitter, less heat
+
+    def calibrate(self, leg, trim, invert):
+        self.cal[leg] = {"trim": max(-30, min(30, int(trim))), "invert": bool(invert)}
+        CONFIG.write_text(json.dumps(self.cal, indent=2))
+        self.set(mode="manual", cmd="stop")
+
+    # ---------- sensors ----------
+    def distance(self, name):
+        return round(self.sensors[name].distance * 100, 1)
+
+    def blocked(self, cmd):
+        return ((cmd == "forward" and self.distance("front") < STOP_CM) or
+                (cmd == "backward" and self.distance("rear") < STOP_CM))
+
+    # ---------- motion ----------
+    def set(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+        self.version += 1           # interrupts the current movement
+
+    def move(self, targets, duration, ver, name, fast=()):
+        """Cosine-eased move. Legs in `fast` finish in the first quarter."""
+        start = dict(self.pos)
+        steps = max(1, int(duration / DT))
+        for i in range(1, steps + 1):
+            if self.version != ver or self.blocked(name):
+                return False
+            for leg, goal in targets.items():
+                t = min(1, i / steps * (4 if leg in fast else 1))
+                k = (1 - math.cos(math.pi * t)) / 2
+                self.write(leg, start[leg] + (goal - start[leg]) * k)
+            time.sleep(DT)
+        return True
+
+    def cycle(self, name, ver):
+        left, right = {"forward": (1, 1), "backward": (-1, -1),
+                       "left": (-1, 1), "right": (1, -1)}[name]
+        d = {"fl": left, "bl": left, "fr": right, "br": right}
+        T = 0.9 - 0.12 * self.speed
+        if self.gait == "creep":
+            # Return one leg at a time (3 feet hold), in diagonal order...
+            for leg in ("fl", "br", "fr", "bl"):
+                if not self.move({leg: AMP * d[leg]}, T * 0.4, ver, name):
+                    return False
+            # ...then all four push together.
+            return self.move({l: -AMP * d[l] for l in d}, T, ver, name)
+        # Trot (experimental): one diagonal pushes slowly, the other flicks back
+        for push, swing in ((("fl", "br"), ("fr", "bl")), (("fr", "bl"), ("fl", "br"))):
+            targets = {l: -AMP * d[l] for l in push}
+            targets.update({l: AMP * d[l] for l in swing})
+            if not self.move(targets, T, ver, name, fast=swing):
+                return False
+        return True
+
+    def auto_step(self, ver):
+        if self.distance("front") > CLEAR_CM:
+            self.action = "forward"
+            self.cycle("forward", ver)
+            return
+        for _ in range(2):                       # back away if safe
+            if self.distance("rear") > CLEAR_CM:
+                self.action = "backward"
+                if not self.cycle("backward", ver):
+                    break
+        self.action = random.choice(("left", "right"))
+        for _ in range(4):
+            if not self.cycle(self.action, ver):
+                break
+
+    def run(self):
+        idle_ver = None
+        while self.running:
+            ver = self.version
+            if time.time() - self.last_seen > 2.5 and (self.mode == "auto" or self.cmd != "stop"):
+                self.set(mode="manual", cmd="stop")   # phone lost: stop
+                continue
+            if self.mode == "auto":
+                idle_ver = None
+                self.auto_step(ver)
+            elif self.cmd != "stop" and not self.blocked(self.cmd):
+                idle_ver = None
+                self.cycle(self.cmd, ver)
+            else:
+                if idle_ver != ver:
+                    self.neutral()
+                    time.sleep(0.5)
+                    self.relax()
+                    idle_ver = ver
+                time.sleep(0.05)
+
+    def start(self):
+        # Heartbeat watchdog runs inside move() via the version counter
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+        threading.Thread(target=self.watchdog, daemon=True).start()
+
+    def watchdog(self):
+        while self.running:
+            if time.time() - self.last_seen > 2.5 and (self.mode == "auto" or self.cmd != "stop"):
+                self.set(mode="manual", cmd="stop")
+            time.sleep(0.2)
+
+    def close(self):
+        self.running = False
+        self.version += 1
+        if hasattr(self, "thread"):
+            self.thread.join(timeout=2)
+        self.neutral()
+        time.sleep(0.4)
+        self.relax()
+
+
+def power_status():
+    def vc(*a):
+        try:
+            return subprocess.check_output(["vcgencmd", *a], text=True, timeout=1).strip()
+        except Exception:
+            return ""
+    volts = vc("pmic_read_adc", "EXT5V_V").split("=")[-1]
+    flags = vc("get_throttled").split("=")[-1]
+    low = bool(flags and int(flags, 16) & 0x1)
+    return f"Pi input {volts or '?'}" + (" LOW VOLTAGE!" if low else " OK" if flags else "")
+
+
+if __name__ == "__main__":      # hardware tests
+    bot = Robot()
+    try:
+        if sys.argv[1:2] == ["servo"]:       # python3 robot.py servo fl
+            for p in (0, 20, -20, 0):
+                bot.write(sys.argv[2], p)
+                time.sleep(1)
+        elif sys.argv[1:2] == ["sensors"]:
+            while True:
+                print("front", bot.distance("front"), "rear", bot.distance("rear"))
+                time.sleep(0.5)
+        elif sys.argv[1:2] == ["walk"]:      # 4 cycles forward
+            for _ in range(4):
+                bot.cycle("forward", bot.version)
+        else:
+            print("usage: robot.py servo fl|fr|bl|br | sensors | walk")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        bot.close()
