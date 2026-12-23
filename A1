@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Phone dashboard. Run: python3 app.py, then open http://<pi-ip>:5000"""
+import signal, sys, time
+from flask import Flask, jsonify, request
+from robot import Robot, power_status
+
+app = Flask(__name__)
+bot = Robot()
+
+PAGE = """<!doctype html><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Quadruped</title>
+<style>
+:root{color-scheme:light dark}
+body{font:16px system-ui;max-width:420px;margin:auto;padding:12px;text-align:center}
+button,select{font:inherit;padding:16px;border-radius:12px;border:1px solid #888}
+.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+#stop{background:#c62828;color:#fff;font-weight:700}
+.row{display:flex;gap:8px;margin:10px 0;align-items:center}
+.row>*{flex:1}
+input[type=number]{width:60px;font:inherit}
+#info{font-size:18px;white-space:pre-line}
+</style>
+<h2>Quadruped</h2>
+<p id="info">Connecting…</p>
+<div class="pad">
+<i></i><button onclick="drive('forward')">▲ Forward</button><i></i>
+<button onclick="drive('left')">◀ Left</button>
+<button id="stop" onclick="drive('stop')">STOP</button>
+<button onclick="drive('right')">Right ▶</button>
+<i></i><button onclick="drive('backward')">▼ Back</button><i></i>
+</div>
+<div class="row">
+<button onclick="send('/mode',{mode:'manual'})">Manual</button>
+<button onclick="send('/mode',{mode:'auto'})">Auto avoid</button></div>
+<div class="row">Speed <input type="range" min="1" max="5" value="3"
+ onchange="send('/settings',{speed:+this.value})"></div>
+<div class="row">Gait <select onchange="send('/settings',{gait:this.value})">
+<option value="creep">Creep (reliable)</option>
+<option value="trot">Diagonal trot (experimental)</option></select></div>
+<details><summary>Servo calibration</summary><div id="cal"></div></details>
+<script>
+const $=id=>document.getElementById(id);
+const post=(u,d)=>fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)});
+const send=(u,d)=>post(u,d).catch(()=>$('info').textContent='Connection lost');
+const drive=c=>send('/drive',{cmd:c});
+const names={fl:'Front left',fr:'Front right',bl:'Back left',br:'Back right'};
+fetch('/cal').then(r=>r.json()).then(cal=>{
+ for(const leg in names){
+  const row=document.createElement('div');row.className='row';
+  row.innerHTML=`<span>${names[leg]}</span><label>Trim <input type="number" min="-30" max="30" value="${cal[leg].trim}"></label><label><input type="checkbox" ${cal[leg].invert?'checked':''}> Invert</label>`;
+  const [t,v]=row.querySelectorAll('input');
+  t.onchange=v.onchange=()=>send('/cal',{leg:leg,trim:+t.value,invert:v.checked});
+  $('cal').appendChild(row);
+ }});
+async function poll(){
+ try{
+  const s=await (await fetch('/status',{signal:AbortSignal.timeout(1500)})).json();
+  $('info').textContent=`Mode: ${s.mode} · ${s.action}\\nFront ${s.front} cm · Rear ${s.rear} cm\\n${s.blocked?'⚠ Obstacle!\\n':''}${s.power}`;
+ }catch(e){$('info').textContent='Connection lost';}
+ setTimeout(poll,500);
+}
+poll();
+</script>"""
+
+
+@app.get("/")
+def index():
+    return PAGE
+
+
+@app.get("/status")
+def status():
+    bot.last_seen = time.time()          # phone heartbeat
+    front, rear = bot.distance("front"), bot.distance("rear")
+    return jsonify(mode=bot.mode, front=front, rear=rear, power=power_status(),
+                   action=bot.action if bot.mode == "auto" else bot.cmd,
+                   blocked=front < 15 or rear < 15)
+
+
+@app.post("/drive")
+def drive():
+    cmd = request.get_json()["cmd"]
+    if cmd not in ("forward", "backward", "left", "right", "stop"):
+        return "bad command", 400
+    bot.last_seen = time.time()
+    bot.set(mode="manual", cmd=cmd)
+    return "ok"
+
+
+@app.post("/mode")
+def mode():
+    m = request.get_json()["mode"]
+    if m not in ("manual", "auto"):
+        return "bad mode", 400
+    bot.last_seen = time.time()
+    bot.set(mode=m, cmd="stop")
+    return "ok"
+
+
+@app.post("/settings")
+def settings():
+    d = request.get_json()
+    if "speed" in d:
+        bot.set(speed=max(1, min(5, int(d["speed"]))))
+    if d.get("gait") in ("creep", "trot"):
+        bot.set(gait=d["gait"])
+    return "ok"
+
+
+@app.route("/cal", methods=["GET", "POST"])
+def cal():
+    if request.method == "POST":
+        d = request.get_json()
+        if d["leg"] not in bot.cal:
+            return "bad leg", 400
+        bot.calibrate(d["leg"], d["trim"], d["invert"])
+    return jsonify(bot.cal)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    bot.start()
+    try:
+        app.run(host="0.0.0.0", port=5000, threaded=True)
+    finally:
+        bot.close()
